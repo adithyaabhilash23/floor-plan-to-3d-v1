@@ -1,0 +1,26 @@
+# Node / Frontend build artifacts
+node_modules/
+frontend/dist/
+dist/
+*.tsbuildinfo
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
+
+# Model weights > 90 MB (exceeds/approaches GitHub's 100 MB limit)
+backend/weights/kelpod/model.onnx

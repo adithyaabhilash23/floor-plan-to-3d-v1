@@ -37,6 +37,20 @@ export interface RoomLabel {
   ocr_raw: string;
 }
 
+export interface CameraPlacement {
+  id: string;            // e.g., "CAM-01", "CAM-02"
+  name: string;          // e.g., "Lobby Cam 1"
+  x: number;             // centred building metres (Three.js X)
+  y: number;             // centred building metres (Three.js Z / floor plan Y)
+  height_m: number;      // mounting height in metres, default 2.5
+  yaw_deg: number;       // horizontal aim angle 0..360 (0 = +X)
+  pitch_deg: number;     // downward tilt in degrees, default -20
+  fov_deg: number;       // horizontal field of view 45..120, default 75
+  range_m: number;       // coverage range 3..15, default 6.5
+  room_name?: string;    // auto-bound to nearest detected room label
+  stream_id?: string;    // e.g., "cam1" (ready for MediaMTX later)
+}
+
 export interface CanonicalBuildingJSON {
   floor_id: string;
   floor_height_m: number;
@@ -44,6 +58,7 @@ export interface CanonicalBuildingJSON {
   walls: WallSegment[];
   polygons?: BuildingPolygons | null;
   rooms?: RoomLabel[];
+  cameras?: CameraPlacement[];
   ocr_boxes_erased?: number;
   preview_overlay_base64: string;
   preview_base_base64?: string | null;

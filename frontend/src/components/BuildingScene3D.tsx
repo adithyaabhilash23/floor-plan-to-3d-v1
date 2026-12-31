@@ -3,10 +3,18 @@ import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { Edges, Grid, Html, OrbitControls } from "@react-three/drei";
 import * as THREE from "three";
 import type { OrbitControls as OrbitControlsImpl } from "three-stdlib";
-import { Box, Compass, Eye, EyeOff, MapPin, Maximize2, Move, RotateCcw, Trash2, Undo2 } from "lucide-react";
-import type { CanonicalBuildingJSON, Polygon2D, PolygonClass, RoomLabel, SelectedElementRef } from "../types/building";
+import { Box, Compass, Eye, EyeOff, MapPin, Maximize2, Move, RotateCcw, Trash2, Undo2, Video, X } from "lucide-react";
+import type {
+  CameraPlacement,
+  CanonicalBuildingJSON,
+  Polygon2D,
+  PolygonClass,
+  RoomLabel,
+  SelectedElementRef,
+} from "../types/building";
 import { buildWallMeshTransforms } from "../utils/wallGeometry";
 import { computePolygonMetrics, polygonToThreeShape } from "../utils/polygonGeometry";
+import { CameraMarkers3D } from "./CameraMarkers3D";
 
 type CameraPreset = "perspective" | "isometric" | "top";
 type MaterialTheme = "plaster" | "clay" | "slate";
@@ -18,8 +26,19 @@ interface BuildingScene3DProps {
   canUndo: boolean;
   undoCount: number;
   selectedElement: SelectedElementRef | null;
+  selectedCameraId: string | null;
+  isPlacingCamera: boolean;
+  focusCameraRequest: { id: string; nonce: number } | null;
   onSelectElement: (element: SelectedElementRef | null) => void;
   onDeleteElement: (element: SelectedElementRef) => void;
+  onSelectCamera: (id: string | null) => void;
+  onTogglePlaceCamera: () => void;
+  onAddCamera: (x: number, y: number) => void;
+  onUpdateCamera: (id: string, patch: Partial<CameraPlacement>) => void;
+  onStartCameraDrag: () => void;
+  onMoveCamera: (id: string, x: number, y: number) => void;
+  onEndCameraDrag: (id: string, x: number, y: number) => void;
+  onDeleteCamera: (id: string) => void;
   onUndo: () => void;
 }
 
@@ -57,12 +76,44 @@ function isTypingOrModalOpen(target: EventTarget | null): boolean {
   return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT";
 }
 
+function FloorRaycastBridge({
+  raycastRef,
+}: {
+  raycastRef: React.MutableRefObject<((clientX: number, clientY: number) => THREE.Vector3 | null) | null>;
+}) {
+  const { camera, gl } = useThree();
+  const raycaster = useMemo(() => new THREE.Raycaster(), []);
+  const floorPlane = useMemo(() => new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), []);
+  const ndc = useMemo(() => new THREE.Vector2(), []);
+
+  useEffect(() => {
+    raycastRef.current = (clientX: number, clientY: number) => {
+      const rect = gl.domElement.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return null;
+      ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(ndc, camera);
+      const hit = new THREE.Vector3();
+      return raycaster.ray.intersectPlane(floorPlane, hit) ? hit : null;
+    };
+    return () => {
+      raycastRef.current = null;
+    };
+  }, [camera, gl, raycastRef, raycaster, floorPlane, ndc]);
+
+  return null;
+}
+
 function CameraController({
   bounds,
   presetRequest,
+  focusTarget,
+  orbitEnabled,
 }: {
   bounds: { width: number; depth: number };
   presetRequest: { preset: CameraPreset; nonce: number } | null;
+  focusTarget: { x: number; y: number; z: number; nonce: number } | null;
+  orbitEnabled: boolean;
 }) {
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
   const { camera } = useThree();
@@ -102,6 +153,15 @@ function CameraController({
     controls.update();
   }, [presetRequest, bounds.width, bounds.depth, camera]);
 
+  useEffect(() => {
+    if (!focusTarget) return;
+    const controls = controlsRef.current;
+    if (!controls) return;
+    controls.target.set(focusTarget.x, focusTarget.y * 0.6, focusTarget.z);
+    camera.position.set(focusTarget.x + 5.5, Math.max(4.5, focusTarget.y + 3.8), focusTarget.z + 5.5);
+    controls.update();
+  }, [focusTarget, camera]);
+
   useFrame((_, delta) => {
     const controls = controlsRef.current;
     if (!controls || keysPressed.current.size === 0) return;
@@ -132,6 +192,7 @@ function CameraController({
     <OrbitControls
       ref={controlsRef}
       makeDefault
+      enabled={orbitEnabled}
       enableDamping
       dampingFactor={0.07}
       enableZoom
@@ -526,8 +587,19 @@ export function BuildingScene3D({
   canUndo,
   undoCount,
   selectedElement,
+  selectedCameraId,
+  isPlacingCamera,
+  focusCameraRequest,
   onSelectElement,
   onDeleteElement,
+  onSelectCamera,
+  onTogglePlaceCamera,
+  onAddCamera,
+  onUpdateCamera,
+  onStartCameraDrag,
+  onMoveCamera,
+  onEndCameraDrag,
+  onDeleteCamera,
   onUndo,
 }: BuildingScene3DProps) {
   const [theme, setTheme] = useState<MaterialTheme>("plaster");
@@ -535,10 +607,77 @@ export function BuildingScene3D({
   const [showUnderlay, setShowUnderlay] = useState(true);
   const [showRoomLabels, setShowRoomLabels] = useState(true);
   const [underlayOpacity, setUnderlayOpacity] = useState(0.55);
+  const [hoverPoint, setHoverPoint] = useState<[number, number] | null>(null);
+  const [isExternalDragOver, setIsExternalDragOver] = useState(false);
+  const [draggingCameraId, setDraggingCameraId] = useState<string | null>(null);
   const [presetRequest, setPresetRequest] = useState<{
     preset: CameraPreset;
     nonce: number;
   } | null>(null);
+
+  const floorRaycastRef = useRef<((clientX: number, clientY: number) => THREE.Vector3 | null) | null>(null);
+  const lastDragPosRef = useRef<{ x: number; y: number } | null>(null);
+
+  const isCameraDragEvent = (e: React.DragEvent<HTMLElement>) => {
+    const types = Array.from(e.dataTransfer.types);
+    return types.includes("application/x-rivox-camera") || types.includes("text/plain");
+  };
+
+  // Window-level pointer tracking for smooth in-scene camera dragging
+  useEffect(() => {
+    if (!draggingCameraId) return;
+
+    document.body.style.cursor = "grabbing";
+
+    const onPointerMove = (e: PointerEvent) => {
+      const hit = floorRaycastRef.current?.(e.clientX, e.clientY);
+      if (!hit) return;
+      lastDragPosRef.current = { x: hit.x, y: hit.z };
+      onMoveCamera(draggingCameraId, hit.x, hit.z);
+    };
+
+    const finishDrag = () => {
+      const pos = lastDragPosRef.current;
+      if (pos) {
+        onEndCameraDrag(draggingCameraId, pos.x, pos.y);
+      }
+      lastDragPosRef.current = null;
+      setDraggingCameraId(null);
+      document.body.style.cursor = "auto";
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", finishDrag);
+    window.addEventListener("pointercancel", finishDrag);
+
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", finishDrag);
+      window.removeEventListener("pointercancel", finishDrag);
+      document.body.style.cursor = "auto";
+    };
+  }, [draggingCameraId, onMoveCamera, onEndCameraDrag]);
+
+  const handleStartDrag = (id: string) => {
+    const cam = cameras.find((c) => c.id === id);
+    if (!cam) return;
+    lastDragPosRef.current = { x: cam.x, y: cam.y };
+    onStartCameraDrag();
+    setDraggingCameraId(id);
+  };
+
+  const cameras = building?.cameras ?? [];
+  const selectedCamera = useMemo(
+    () => cameras.find((c) => c.id === selectedCameraId) ?? null,
+    [cameras, selectedCameraId],
+  );
+
+  const focusTarget = useMemo(() => {
+    if (!focusCameraRequest) return null;
+    const cam = cameras.find((c) => c.id === focusCameraRequest.id);
+    if (!cam) return null;
+    return { x: cam.x, y: cam.height_m, z: cam.y, nonce: focusCameraRequest.nonce };
+  }, [focusCameraRequest, cameras]);
 
   // Re-frame camera only when a fresh extraction arrives (not on deletes/undos).
   const extractionKeyRef = useRef<string | null>(null);
@@ -554,10 +693,22 @@ export function BuildingScene3D({
     }
   }, [building]);
 
-  // Global keyboard shortcuts: Delete/Backspace deletes selected element; Ctrl+Z/Cmd+Z undoes.
+  useEffect(() => {
+    if (!isPlacingCamera) {
+      setHoverPoint(null);
+    }
+  }, [isPlacingCamera]);
+
+  // Global keyboard shortcuts: Delete/Backspace deletes selected element or camera; Ctrl+Z/Cmd+Z undoes.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isTypingOrModalOpen(e.target)) return;
+
+      if (e.key === "Escape" && isPlacingCamera) {
+        e.preventDefault();
+        onTogglePlaceCamera();
+        return;
+      }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
         if (canUndo) {
@@ -567,14 +718,28 @@ export function BuildingScene3D({
         return;
       }
 
-      if ((e.key === "Delete" || e.key === "Backspace") && selectedElement) {
-        e.preventDefault();
-        onDeleteElement(selectedElement);
+      if (e.key === "Delete" || e.key === "Backspace") {
+        if (selectedCameraId) {
+          e.preventDefault();
+          onDeleteCamera(selectedCameraId);
+        } else if (selectedElement) {
+          e.preventDefault();
+          onDeleteElement(selectedElement);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedElement, canUndo, onDeleteElement, onUndo]);
+  }, [
+    selectedElement,
+    selectedCameraId,
+    isPlacingCamera,
+    canUndo,
+    onDeleteElement,
+    onDeleteCamera,
+    onTogglePlaceCamera,
+    onUndo,
+  ]);
 
   const selectedInfo = useMemo(() => {
     if (!building || !selectedElement) return null;
@@ -618,13 +783,51 @@ export function BuildingScene3D({
     : null;
 
   return (
-    <main className="relative flex-1 overflow-hidden bg-gradient-to-b from-slate-900 via-slate-950 to-black">
+    <main
+      className={`relative flex-1 overflow-hidden bg-gradient-to-b from-slate-900 via-slate-950 to-black ${
+        isExternalDragOver ? "ring-2 ring-inset ring-[#06b6d4]/70" : ""
+      }`}
+      onDragOver={(e) => {
+        if (!building || !isCameraDragEvent(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+        if (!isExternalDragOver) setIsExternalDragOver(true);
+        const hit = floorRaycastRef.current?.(e.clientX, e.clientY);
+        if (hit) {
+          setHoverPoint([hit.x, hit.z]);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setIsExternalDragOver(false);
+          setHoverPoint(null);
+        }
+      }}
+      onDrop={(e) => {
+        if (!building) return;
+        const customPayload = e.dataTransfer.getData("application/x-rivox-camera");
+        const textPayload = e.dataTransfer.getData("text/plain");
+        if (!customPayload && textPayload !== "rivox-camera") return;
+        e.preventDefault();
+        const hit = floorRaycastRef.current?.(e.clientX, e.clientY);
+        if (hit) {
+          onAddCamera(hit.x, hit.z);
+        }
+        setIsExternalDragOver(false);
+        setHoverPoint(null);
+      }}
+    >
       <Canvas
         shadows
         dpr={[1, 2]}
         camera={{ position: [10, 8.5, 12], fov: 42, near: 0.1, far: 300 }}
-        onPointerMissed={() => onSelectElement(null)}
+        onPointerMissed={() => {
+          if (draggingCameraId) return;
+          onSelectElement(null);
+          onSelectCamera(null);
+        }}
       >
+        <FloorRaycastBridge raycastRef={floorRaycastRef} />
         <color attach="background" args={["#0b1120"]} />
         <fog attach="fog" args={["#0b1120", 35, 110]} />
 
@@ -688,10 +891,61 @@ export function BuildingScene3D({
             {showRoomLabels && building.rooms && building.rooms.length > 0 && (
               <BuildingRoomLabels rooms={building.rooms} />
             )}
+
+            <CameraMarkers3D
+              cameras={cameras}
+              selectedCameraId={selectedCameraId}
+              draggingCameraId={draggingCameraId}
+              showLabels={showRoomLabels}
+              onSelectCamera={(id) => onSelectCamera(id)}
+              onStartCameraDrag={handleStartDrag}
+            />
+
+            {isPlacingCamera && (
+              <mesh
+                position={[0, 0.02, 0]}
+                rotation={[-Math.PI / 2, 0, 0]}
+                onPointerMove={(e) => {
+                  e.stopPropagation();
+                  setHoverPoint([e.point.x, e.point.z]);
+                  document.body.style.cursor = "crosshair";
+                }}
+                onPointerOut={() => {
+                  setHoverPoint(null);
+                  document.body.style.cursor = "auto";
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAddCamera(e.point.x, e.point.z);
+                  document.body.style.cursor = "auto";
+                }}
+              >
+                <planeGeometry args={[bounds.width + 2, bounds.depth + 2]} />
+                <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+              </mesh>
+            )}
+
+            {(isPlacingCamera || isExternalDragOver) && hoverPoint && (
+              <group position={[hoverPoint[0], 0.04, hoverPoint[1]]}>
+                <mesh rotation={[-Math.PI / 2, 0, 0]}>
+                  <ringGeometry args={[0.25, 0.36, 28]} />
+                  <meshBasicMaterial color="#06b6d4" transparent opacity={0.85} depthWrite={false} />
+                </mesh>
+                <mesh position={[0, 1.1, 0]}>
+                  <cylinderGeometry args={[0.02, 0.02, 2.2, 8]} />
+                  <meshBasicMaterial color="#06b6d4" transparent opacity={0.5} depthWrite={false} />
+                </mesh>
+              </group>
+            )}
           </group>
         )}
 
-        <CameraController bounds={bounds} presetRequest={presetRequest} />
+        <CameraController
+          bounds={bounds}
+          presetRequest={presetRequest}
+          focusTarget={focusTarget}
+          orbitEnabled={!draggingCameraId}
+        />
       </Canvas>
 
       {/* Top Floating Viewport Controls Bar */}
@@ -814,6 +1068,25 @@ export function BuildingScene3D({
             2D Plan
           </button>
 
+          {building && (
+            <>
+              <span className="h-4 w-px bg-slate-800" aria-hidden="true" />
+              <button
+                type="button"
+                aria-pressed={isPlacingCamera}
+                onClick={onTogglePlaceCamera}
+                className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                  isPlacingCamera
+                    ? "bg-[#06b6d4] text-[#080c14]"
+                    : "bg-[#141c2e] text-cyan-300 hover:bg-[#1c2538]"
+                }`}
+              >
+                <Video className="h-3 w-3" aria-hidden="true" />
+                {isPlacingCamera ? "Cancel" : "Add Camera"}
+              </button>
+            </>
+          )}
+
           {showUnderlay && (
             <label className="flex items-center gap-1.5 text-[11px] text-slate-400">
               <span>Opacity</span>
@@ -844,6 +1117,170 @@ export function BuildingScene3D({
               walls, doors, and windows with ResNet-34 UNet or OpenCV and inspect the 3D building.
             </p>
           </div>
+        </div>
+      )}
+
+      {/* Subtle Placement / Drop Mode Banner */}
+      {(isPlacingCamera || isExternalDragOver) && building && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-16 flex justify-center px-4">
+          <div className="rounded-full border border-[#06b6d4]/40 bg-[#0d1322]/90 px-3.5 py-1 text-xs font-medium text-cyan-200 shadow-lg backdrop-blur-md">
+            {isExternalDragOver
+              ? "Drop to place camera on floor plan"
+              : "Click anywhere on the floor plan to place camera"}
+          </div>
+        </div>
+      )}
+
+      {/* Selected Camera Inspector (Bottom-Left) */}
+      {selectedCamera && building && (
+        <div className="absolute bottom-16 left-4 z-20 w-64 space-y-3 rounded-2xl border border-[#1c2538] bg-[#0d1322]/92 p-4 shadow-2xl shadow-black/60 backdrop-blur-xl">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-[#3b82f6]" />
+              <span className="font-mono text-xs font-semibold text-white">
+                {selectedCamera.id}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onSelectCamera(null)}
+              aria-label="Close camera inspector"
+              className="cursor-pointer rounded-md p-1 text-slate-400 hover:bg-[#141c2e] hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <input
+            type="text"
+            value={selectedCamera.name}
+            onChange={(e) => onUpdateCamera(selectedCamera.id, { name: e.target.value })}
+            aria-label="Camera name"
+            className="w-full rounded-lg border border-[#1c2538] bg-[#080c14] px-2.5 py-1.5 text-xs text-slate-100 focus:border-[#3b82f6] focus:outline-none"
+          />
+
+          {building.rooms && building.rooms.length > 0 && (
+            <label className="block space-y-1">
+              <span className="text-[11px] text-slate-400">Room</span>
+              <select
+                value={selectedCamera.room_name ?? ""}
+                onChange={(e) =>
+                  onUpdateCamera(selectedCamera.id, {
+                    room_name: e.target.value || undefined,
+                  })
+                }
+                className="w-full rounded-lg border border-[#1c2538] bg-[#080c14] px-2.5 py-1.5 text-xs text-slate-100 focus:border-[#3b82f6] focus:outline-none"
+              >
+                <option value="">Unassigned</option>
+                {building.rooms.map((r) => (
+                  <option key={r.id} value={r.name}>
+                    {r.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          <div className="space-y-2.5 text-[11px]">
+            <label className="block space-y-1">
+              <div className="flex justify-between text-slate-400">
+                <span>Aim</span>
+                <span className="font-mono text-slate-200">{Math.round(selectedCamera.yaw_deg)}°</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={360}
+                step={1}
+                value={selectedCamera.yaw_deg}
+                onChange={(e) =>
+                  onUpdateCamera(selectedCamera.id, { yaw_deg: Number(e.target.value) })
+                }
+                className="w-full cursor-pointer accent-[#3b82f6]"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <div className="flex justify-between text-slate-400">
+                <span>Tilt</span>
+                <span className="font-mono text-slate-200">{Math.round(selectedCamera.pitch_deg)}°</span>
+              </div>
+              <input
+                type="range"
+                min={-60}
+                max={0}
+                step={1}
+                value={selectedCamera.pitch_deg}
+                onChange={(e) =>
+                  onUpdateCamera(selectedCamera.id, { pitch_deg: Number(e.target.value) })
+                }
+                className="w-full cursor-pointer accent-[#3b82f6]"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <div className="flex justify-between text-slate-400">
+                <span>FOV</span>
+                <span className="font-mono text-slate-200">{Math.round(selectedCamera.fov_deg)}°</span>
+              </div>
+              <input
+                type="range"
+                min={45}
+                max={120}
+                step={1}
+                value={selectedCamera.fov_deg}
+                onChange={(e) =>
+                  onUpdateCamera(selectedCamera.id, { fov_deg: Number(e.target.value) })
+                }
+                className="w-full cursor-pointer accent-[#06b6d4]"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <div className="flex justify-between text-slate-400">
+                <span>Range</span>
+                <span className="font-mono text-slate-200">{selectedCamera.range_m.toFixed(1)}m</span>
+              </div>
+              <input
+                type="range"
+                min={3}
+                max={15}
+                step={0.5}
+                value={selectedCamera.range_m}
+                onChange={(e) =>
+                  onUpdateCamera(selectedCamera.id, { range_m: Number(e.target.value) })
+                }
+                className="w-full cursor-pointer accent-[#06b6d4]"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <div className="flex justify-between text-slate-400">
+                <span>Height</span>
+                <span className="font-mono text-slate-200">{selectedCamera.height_m.toFixed(1)}m</span>
+              </div>
+              <input
+                type="range"
+                min={1.2}
+                max={Math.max(2.5, building.floor_height_m)}
+                step={0.1}
+                value={selectedCamera.height_m}
+                onChange={(e) =>
+                  onUpdateCamera(selectedCamera.id, { height_m: Number(e.target.value) })
+                }
+                className="w-full cursor-pointer accent-[#3b82f6]"
+              />
+            </label>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onDeleteCamera(selectedCamera.id)}
+            className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 py-1.5 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/20"
+          >
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Delete Camera</span>
+          </button>
         </div>
       )}
 

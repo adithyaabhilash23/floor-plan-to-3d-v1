@@ -1,16 +1,21 @@
 import { useId, useState } from "react";
 import {
+  ArrowLeft,
   Check,
   Copy,
+  Crosshair,
   Download,
   FileImage,
+  GripVertical,
   Layers,
   Loader2,
   PencilRuler,
   Sparkles,
+  Trash2,
   Upload,
+  Video,
 } from "lucide-react";
-import type { CanonicalBuildingJSON, DetailLevel, RoomLabel } from "../types/building";
+import type { CameraPlacement, CanonicalBuildingJSON, DetailLevel, RoomLabel } from "../types/building";
 import { FloorPlanEditorDialog } from "./FloorPlanEditorDialog";
 
 interface FloorPlanSidebarProps {
@@ -23,6 +28,8 @@ interface FloorPlanSidebarProps {
   errorMessage: string | null;
   statusMessage: string | null;
   building: CanonicalBuildingJSON | null;
+  selectedCameraId: string | null;
+  isPlacingCamera: boolean;
   onFileSelect: (file: File) => void;
   onDetailLevelChange: (level: DetailLevel) => void;
   onWallHeightChange: (value: number) => void;
@@ -33,6 +40,13 @@ interface FloorPlanSidebarProps {
     polygons: NonNullable<CanonicalBuildingJSON["polygons"]> | null;
     rooms: RoomLabel[];
   }) => void;
+  onTogglePlaceCamera: () => void;
+  onSelectCamera: (id: string | null) => void;
+  onFocusCamera: (id: string) => void;
+  onUpdateCamera: (id: string, patch: Partial<CameraPlacement>) => void;
+  onDeleteCamera: (id: string) => void;
+  onBackToHome?: () => void;
+  onExportedJson?: (floorId: string) => void;
 }
 
 export function FloorPlanSidebar({
@@ -45,12 +59,21 @@ export function FloorPlanSidebar({
   errorMessage,
   statusMessage,
   building,
+  selectedCameraId,
+  isPlacingCamera,
   onFileSelect,
   onDetailLevelChange,
   onWallHeightChange,
   onTargetWidthChange,
   onExtractSubmit,
   onApplyCleanup,
+  onTogglePlaceCamera,
+  onSelectCamera,
+  onFocusCamera,
+  onUpdateCamera,
+  onDeleteCamera,
+  onBackToHome,
+  onExportedJson,
 }: FloorPlanSidebarProps) {
   const fileInputId = useId();
   const heightId = useId();
@@ -110,13 +133,25 @@ export function FloorPlanSidebar({
     anchor.download = `rivox-${building.floor_id.toLowerCase()}-building.json`;
     anchor.click();
     URL.revokeObjectURL(url);
+    onExportedJson?.(building.floor_id);
   };
 
   return (
     <aside className="flex h-full w-full flex-col border-r border-slate-800/80 bg-slate-950/95 text-slate-100 lg:w-[400px] lg:shrink-0">
       {/* Header */}
-      <header className="flex items-center justify-between border-b border-slate-800/80 px-5 py-4">
+      <header className="flex items-center justify-between gap-2 border-b border-slate-800/80 px-5 py-4">
         <div className="flex items-center gap-3">
+          {onBackToHome && (
+            <button
+              type="button"
+              onClick={onBackToHome}
+              title="Back to Home"
+              aria-label="Back to Home"
+              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[#1c2538] bg-[#0d1322] text-slate-300 transition-colors hover:border-[#3b82f6]/50 hover:text-white"
+            >
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
           <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400 ring-1 ring-sky-500/30">
             <Layers className="h-5 w-5" aria-hidden="true" />
           </div>
@@ -424,6 +459,305 @@ export function FloorPlanSidebar({
           </section>
         )}
 
+        {/* CCTV Camera Placement Controls */}
+        {building && (
+          <section className="space-y-2.5 rounded-xl border border-[#1c2538] bg-[#0d1322] p-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                CCTV Cameras
+              </h3>
+              <span className="font-mono text-[11px] text-cyan-300">
+                {building.cameras?.length ?? 0} placed
+              </span>
+            </div>
+
+            <div
+              draggable
+              onDragStart={(e) => {
+                e.dataTransfer.setData("application/x-rivox-camera", JSON.stringify({ type: "cctv" }));
+                e.dataTransfer.setData("text/plain", "rivox-camera");
+                e.dataTransfer.effectAllowed = "copy";
+              }}
+              className="flex cursor-grab items-center gap-2.5 rounded-lg border border-[#1c2538] bg-[#141c2e] px-3 py-2.5 transition-colors hover:border-[#06b6d4]/60 hover:bg-[#192338] active:cursor-grabbing"
+            >
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#06b6d4]/15 text-[#06b6d4]">
+                <Video className="h-4 w-4" aria-hidden="true" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-semibold text-slate-100">CCTV Camera</div>
+                <div className="text-[11px] text-slate-400">
+                  Drag onto 3D floor or click Add Camera
+                </div>
+              </div>
+              <GripVertical className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+            </div>
+
+            <button
+              type="button"
+              aria-pressed={isPlacingCamera}
+              onClick={onTogglePlaceCamera}
+              className={`flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                isPlacingCamera
+                  ? "border-[#06b6d4] bg-[#06b6d4] text-[#080c14]"
+                  : "border-[#06b6d4]/40 bg-[#06b6d4]/10 text-cyan-200 hover:bg-[#06b6d4]/20"
+              }`}
+            >
+              <Video className="h-3.5 w-3.5" aria-hidden="true" />
+              {isPlacingCamera ? "Cancel Placement (Esc)" : "Add Camera"}
+            </button>
+
+            {/* Placed Cameras List */}
+            {(() => {
+              const cameras = building.cameras ?? [];
+              const selectedCamera = cameras.find((c) => c.id === selectedCameraId) ?? null;
+
+              return (
+                <div className="space-y-2.5 pt-1">
+                  {cameras.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-[#1c2538] bg-[#080c14]/60 px-3 py-3 text-center text-[11px] text-slate-500">
+                      No cameras placed yet.
+                    </div>
+                  ) : (
+                    <ul className="max-h-48 space-y-1.5 overflow-y-auto pr-0.5" aria-label="Placed cameras">
+                      {cameras.map((cam) => {
+                        const isActive = cam.id === selectedCameraId;
+                        return (
+                          <li
+                            key={cam.id}
+                            className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 transition-colors ${
+                              isActive
+                                ? "border-[#3b82f6]/70 bg-[#3b82f6]/12"
+                                : "border-[#1c2538] bg-[#080c14]/70 hover:border-[#2a3650] hover:bg-[#141c2e]/70"
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onSelectCamera(cam.id)}
+                              className="min-w-0 flex-1 cursor-pointer text-left"
+                            >
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                    isActive ? "bg-[#3b82f6]" : "bg-[#06b6d4]"
+                                  }`}
+                                />
+                                <span className="font-mono text-[11px] font-semibold text-white">
+                                  {cam.id}
+                                </span>
+                                <span className="truncate text-[11px] text-slate-300">
+                                  {cam.name}
+                                </span>
+                              </div>
+                              <div className="mt-0.5 flex items-center gap-1.5 pl-3 text-[10px] text-slate-400">
+                                <span className="truncate">{cam.room_name || "Unassigned"}</span>
+                                <span className="text-slate-600">·</span>
+                                <span className="font-mono text-cyan-300/90">
+                                  {cam.stream_id || "—"}
+                                </span>
+                              </div>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => onFocusCamera(cam.id)}
+                              title={`Locate ${cam.id} in 3D`}
+                              aria-label={`Locate ${cam.id} in 3D`}
+                              className="cursor-pointer rounded-md p-1.5 text-slate-400 transition-colors hover:bg-[#141c2e] hover:text-cyan-300"
+                            >
+                              <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteCamera(cam.id)}
+                              title={`Delete ${cam.id}`}
+                              aria-label={`Delete ${cam.id}`}
+                              className="cursor-pointer rounded-md p-1.5 text-slate-400 transition-colors hover:bg-rose-500/15 hover:text-rose-300"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+
+                  {/* Full Camera Detail Inspector */}
+                  {selectedCamera && (
+                    <div className="space-y-2.5 rounded-lg border border-[#3b82f6]/40 bg-[#080c14]/90 p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] font-semibold text-[#93c5fd]">
+                          {selectedCamera.id} Details
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-400">
+                          ({selectedCamera.x.toFixed(2)}, {selectedCamera.y.toFixed(2)}) m
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="space-y-1">
+                          <span className="text-[10px] text-slate-400">Name</span>
+                          <input
+                            type="text"
+                            value={selectedCamera.name}
+                            onChange={(e) =>
+                              onUpdateCamera(selectedCamera.id, { name: e.target.value })
+                            }
+                            className="w-full rounded-md border border-[#1c2538] bg-[#0d1322] px-2 py-1 text-[11px] text-slate-100 focus:border-[#3b82f6] focus:outline-none"
+                          />
+                        </label>
+                        <label className="space-y-1">
+                          <span className="text-[10px] text-slate-400">Stream ID</span>
+                          <input
+                            type="text"
+                            value={selectedCamera.stream_id ?? ""}
+                            onChange={(e) =>
+                              onUpdateCamera(selectedCamera.id, { stream_id: e.target.value })
+                            }
+                            placeholder="cam1"
+                            className="w-full rounded-md border border-[#1c2538] bg-[#0d1322] px-2 py-1 font-mono text-[11px] text-cyan-200 focus:border-[#06b6d4] focus:outline-none"
+                          />
+                        </label>
+                      </div>
+
+                      <label className="block space-y-1">
+                        <span className="text-[10px] text-slate-400">Room Binding</span>
+                        <select
+                          value={selectedCamera.room_name ?? ""}
+                          onChange={(e) =>
+                            onUpdateCamera(selectedCamera.id, {
+                              room_name: e.target.value || undefined,
+                            })
+                          }
+                          className="w-full rounded-md border border-[#1c2538] bg-[#0d1322] px-2 py-1 text-[11px] text-slate-100 focus:border-[#3b82f6] focus:outline-none"
+                        >
+                          <option value="">Unassigned</option>
+                          {(building.rooms ?? []).map((r) => (
+                            <option key={r.id} value={r.name}>
+                              {r.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <div className="space-y-2 text-[11px]">
+                        <label className="block space-y-0.5">
+                          <div className="flex justify-between text-slate-400">
+                            <span>Height</span>
+                            <span className="font-mono text-slate-200">
+                              {selectedCamera.height_m.toFixed(1)}m
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={1.2}
+                            max={Math.max(2.5, building.floor_height_m)}
+                            step={0.1}
+                            value={selectedCamera.height_m}
+                            onChange={(e) =>
+                              onUpdateCamera(selectedCamera.id, {
+                                height_m: Number(e.target.value),
+                              })
+                            }
+                            className="w-full cursor-pointer accent-[#3b82f6]"
+                          />
+                        </label>
+
+                        <label className="block space-y-0.5">
+                          <div className="flex justify-between text-slate-400">
+                            <span>FOV</span>
+                            <span className="font-mono text-slate-200">
+                              {Math.round(selectedCamera.fov_deg)}°
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={45}
+                            max={120}
+                            step={1}
+                            value={selectedCamera.fov_deg}
+                            onChange={(e) =>
+                              onUpdateCamera(selectedCamera.id, {
+                                fov_deg: Number(e.target.value),
+                              })
+                            }
+                            className="w-full cursor-pointer accent-[#06b6d4]"
+                          />
+                        </label>
+
+                        <label className="block space-y-0.5">
+                          <div className="flex justify-between text-slate-400">
+                            <span>Aim (Yaw)</span>
+                            <span className="font-mono text-slate-200">
+                              {Math.round(selectedCamera.yaw_deg)}°
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={360}
+                            step={1}
+                            value={selectedCamera.yaw_deg}
+                            onChange={(e) =>
+                              onUpdateCamera(selectedCamera.id, {
+                                yaw_deg: Number(e.target.value),
+                              })
+                            }
+                            className="w-full cursor-pointer accent-[#3b82f6]"
+                          />
+                        </label>
+
+                        <label className="block space-y-0.5">
+                          <div className="flex justify-between text-slate-400">
+                            <span>Tilt (Pitch)</span>
+                            <span className="font-mono text-slate-200">
+                              {Math.round(selectedCamera.pitch_deg)}°
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-60}
+                            max={0}
+                            step={1}
+                            value={selectedCamera.pitch_deg}
+                            onChange={(e) =>
+                              onUpdateCamera(selectedCamera.id, {
+                                pitch_deg: Number(e.target.value),
+                              })
+                            }
+                            className="w-full cursor-pointer accent-[#3b82f6]"
+                          />
+                        </label>
+
+                        <label className="block space-y-0.5">
+                          <div className="flex justify-between text-slate-400">
+                            <span>Range</span>
+                            <span className="font-mono text-slate-200">
+                              {selectedCamera.range_m.toFixed(1)}m
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={3}
+                            max={15}
+                            step={0.5}
+                            value={selectedCamera.range_m}
+                            onChange={(e) =>
+                              onUpdateCamera(selectedCamera.id, {
+                                range_m: Number(e.target.value),
+                              })
+                            }
+                            className="w-full cursor-pointer accent-[#06b6d4]"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+          </section>
+        )}
+
         {/* Canonical Building JSON Metrics & Export */}
         {building && (
           <section className="space-y-2.5 rounded-xl border border-slate-800/90 bg-slate-900/50 p-3">
@@ -533,6 +867,7 @@ export function FloorPlanSidebar({
                     ocr_boxes_erased: building.ocr_boxes_erased ?? 0,
                     bounds_m: building.bounds_m,
                     rooms: building.rooms ?? [],
+                    cameras: building.cameras ?? [],
                     walls: building.walls,
                     ...(building.polygons ? { polygons: building.polygons } : {}),
                   },
